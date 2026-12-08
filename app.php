@@ -94,20 +94,34 @@ final class AssetTrackPdo extends PDO
 
 function app_postgres_sql(string $sql): string
 {
-    $sql = preg_replace('/`([^`]+)`/', '"$1"', $sql) ?? $sql;
+    if (stripos($sql, 'FROM asset_handover_requests h') !== false) {
+        $sql = preg_replace('/\bFOR UPDATE\s*;?\s*$/i', 'FOR UPDATE OF h, a, oldp, newp', $sql) ?? $sql;
+    } elseif (stripos($sql, 'FROM stocktake_sessions s LEFT JOIN users u') !== false) {
+        $sql = preg_replace('/\bFOR UPDATE\s*;?\s*$/i', 'FOR UPDATE OF s', $sql) ?? $sql;
+    }
     $sql = preg_replace_callback('/"((?:[^"]|"")*)"/', static fn(array $m): string => "'" . str_replace("'", "''", str_replace('""', '"', $m[1])) . "'", $sql) ?? $sql;
+    $sql = preg_replace('/`([^`]+)`/', '"$1"', $sql) ?? $sql;
     $sql = preg_replace('/\bINSERT\s+IGNORE\s+INTO\b/i', 'INSERT INTO', $sql, -1, $ignoreCount) ?? $sql;
     if ($ignoreCount > 0 && !preg_match('/\bON\s+CONFLICT\b/i', $sql)) $sql = rtrim(rtrim($sql), ';') . ' ON CONFLICT DO NOTHING';
+    if (preg_match('/\bINSERT\s+INTO\s+(app_settings|google_signup_requests)\b/i', $sql, $insertMatch)
+        && preg_match('/\bON\s+DUPLICATE\s+KEY\s+UPDATE\s+(.+)$/is', $sql, $updateMatch)) {
+        $conflictColumn = strtolower($insertMatch[1]) === 'app_settings' ? 'setting_key' : 'email';
+        $updates = preg_replace('/\bVALUES\(\s*([a-z_][a-z0-9_]*)\s*\)/i', 'EXCLUDED.$1', $updateMatch[1]) ?? $updateMatch[1];
+        $sql = preg_replace('/\bON\s+DUPLICATE\s+KEY\s+UPDATE\s+.+$/is', 'ON CONFLICT (' . $conflictColumn . ') DO UPDATE SET ' . $updates, $sql) ?? $sql;
+    }
     $sql = preg_replace('/\bCAST\(([^()]+)\s+AS\s+UNSIGNED\)/i', 'CAST($1 AS BIGINT)', $sql) ?? $sql;
     $sql = preg_replace('/\bYEAR\(([^()]+)\)/i', 'EXTRACT(YEAR FROM $1)::int', $sql) ?? $sql;
     $sql = preg_replace('/\bCURDATE\(\)/i', 'CURRENT_DATE', $sql) ?? $sql;
-    $sql = preg_replace('/\bDATEDIFF\(([^,()]+),\s*([^()]+)\)/i', '(CAST($1 AS date) - CAST($2 AS date))', $sql) ?? $sql;
+    $sql = preg_replace('/\bDATE_ADD\(\s*CURRENT_DATE\s*,\s*INTERVAL\s+(\d+)\s+DAY\s*\)/i', '(CURRENT_DATE + INTERVAL \'$1 days\')', $sql) ?? $sql;
+    $sql = preg_replace('/\bDATE_SUB\(\s*NOW\(\)\s*,\s*INTERVAL\s+(\d+)\s+DAY\s*\)/i', '(CURRENT_TIMESTAMP - INTERVAL \'$1 days\')', $sql) ?? $sql;
+    $sql = preg_replace('/\bLPAD\(\s*([a-z_][a-z0-9_.]*)\s*,/i', 'LPAD(($1)::text,', $sql) ?? $sql;
+    $sql = preg_replace('/\bLIKE\b/i', 'ILIKE', $sql) ?? $sql;
     return app_postgres_functions($sql);
 }
 
 function app_postgres_functions(string $sql): string
 {
-    foreach (['IF', 'CONCAT'] as $function) {
+    foreach (['IF', 'CONCAT', 'DATEDIFF'] as $function) {
         $offset = 0;
         while (($start = stripos($sql, $function . '(', $offset)) !== false) {
             $open = $start + strlen($function);
@@ -139,7 +153,13 @@ function app_postgres_functions(string $sql): string
                 elseif ($char === ',' && $innerDepth === 0) { $args[] = trim(substr($inside, $argStart, $i - $argStart)); $argStart = $i + 1; }
             }
             $args[] = trim(substr($inside, $argStart));
-            $replacement = $function === 'CONCAT' ? '(' . implode(' || ', $args) . ')' : (count($args) === 3 ? '(CASE WHEN ' . $args[0] . ' THEN ' . $args[1] . ' ELSE ' . $args[2] . ' END)' : $function . '(' . $inside . ')');
+            if ($function === 'CONCAT') {
+                $replacement = '(' . implode(' || ', $args) . ')';
+            } elseif ($function === 'DATEDIFF' && count($args) === 2) {
+                $replacement = '(CAST(' . $args[0] . ' AS date) - CAST(' . $args[1] . ' AS date))';
+            } else {
+                $replacement = count($args) === 3 ? '(CASE WHEN ' . $args[0] . ' THEN ' . $args[1] . ' ELSE ' . $args[2] . ' END)' : $function . '(' . $inside . ')';
+            }
             $sql = substr($sql, 0, $start) . $replacement . substr($sql, $end + 1);
             $offset = $start + strlen($replacement);
         }

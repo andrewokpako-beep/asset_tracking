@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+/vendor/
+/node_modules/
+__pycache__/
+/uploads/
+/storage/
+*.log
+config.local.php
+supabase_seed.sql
